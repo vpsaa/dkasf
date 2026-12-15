@@ -13,8 +13,8 @@ permissions:
 
 jobs:
   vscode:
-    runs-on: ubuntu-latest
-    timeout-minutes: 350   # 5h50 — margem pra não ser morto pelo teto de 6h
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360   # 5h50 — margem pra não ser morto pelo teto de 6h
     steps:
       - name: Install code-server
         run: |
