@@ -6,15 +6,21 @@ on:
 jobs:
   ssh-access:
     runs-on: ubuntu-24.04
-    timeout-minutes: 9999999
+    timeout-minutes: 9999
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Subir sshd
+        run: |
+          sudo apt-get install -y openssh-server
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          echo "${{ secrets.SSH_PUBKEY }}" >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          sudo service ssh start
 
-      - name: Subir tmate
-        uses: mxschmitt/action-tmate@v3
-        with:
-          detached: true
-
-      - name: Manter o job vivo
-        run: sleep 99999999
+      - name: Abrir túnel
+        run: |
+          ssh -p 443 -T \
+            -o StrictHostKeyChecking=no \
+            -o ServerAliveInterval=30 \
+            -o ExitOnForwardFailure=yes \
+            -R0:localhost:22 tcp@a.pinggy.io
