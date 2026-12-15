@@ -1,0 +1,137 @@
+name: VS Code Server (temporary)
+
+on:
+  workflow_dispatch:
+    inputs:
+      password:
+        description: 'Senha do VS Code (vazio = gera uma aleatória)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  vscode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350   # 5h50 - margem pra não ser morto pelo teto de 6h
+    env:
+      INPUT_PASSWORD: ${{ inputs.password }}
+      DATA_DIR: /mnt/data
+
+    steps:
+      # 1) Cria a pasta persistente ANTES de restaurar o cache
+      - name: Prepare data folder
+        run: |
+          sudo mkdir -p "$DATA_DIR"
+          sudo chown -R runner:runner "$DATA_DIR"
+          mkdir -p "$HOME/.local/share/code-server"
+
+      # 2) Restaura os dados da última execução (se existirem)
+      - name: Restore data
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /mnt/data
+            ~/.local/share/code-server
+          key: vscode-${{ github.run_id }}
+          restore-keys: |
+            vscode-
+
+      - name: Install code-server
+        run: |
+          curl -fsSL https://code-server.dev/install.sh | sh
+
+      - name: Install cloudflared
+        run: |
+          curl -fL --output /tmp/cloudflared.deb \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i /tmp/cloudflared.deb
+
+      # 3) Sobe tudo. Termina sozinho em ~335 min (antes do timeout)
+      #    ou quando você rodar no terminal do VS Code:  touch /tmp/stop
+      #    Assim o step de salvar o cache sempre consegue rodar.
+      - name: Start code-server + tunnel
+        run: |
+          rm -f /tmp/stop
+
+          # Senha: a do input, ou uma aleatória se vier vazia
+          PW="${INPUT_PASSWORD:-}"
+          if [ -z "$PW" ]; then
+            PW="$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-20)"
+          fi
+
+          # 1) sobe o code-server (senha via variável de ambiente, abrindo /mnt/data)
+          PASSWORD="$PW" code-server \
+            --bind-addr 127.0.0.1:8080 \
+            --auth password \
+            --disable-telemetry \
+            "$DATA_DIR" > /tmp/code-server.log 2>&1 &
+          CS_PID=$!
+          sleep 5
+          if ! kill -0 $CS_PID 2>/dev/null; then
+            echo "❌ code-server não subiu"
+            cat /tmp/code-server.log
+            exit 1
+          fi
+
+          # 2) sobe o quick tunnel
+          cloudflared tunnel --url http://localhost:8080 > /tmp/cloudflared.log 2>&1 &
+          CF_PID=$!
+
+          # 3) espera a URL aparecer no log
+          URL=""
+          for i in $(seq 1 30); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          if [ -z "$URL" ]; then
+            echo "❌ tunnel não subiu"
+            cat /tmp/cloudflared.log
+            exit 1
+          fi
+
+          # 4) publica no summary da run
+          {
+            echo "### ✅ VS Code Server online"
+            echo ""
+            echo "🔗 **URL**: $URL"
+            echo ""
+            echo "🔑 **Senha**: \`$PW\`"
+            echo ""
+            echo "⏱️ **Teto**: ~5h35 (o job encerra sozinho e salva os dados)"
+            echo ""
+            echo "💾 Salvo entre execuções: \`/mnt/data\` e as extensões/configs do VS Code."
+            echo ""
+            echo "🛑 Pra encerrar salvando: no terminal do VS Code rode \`touch /tmp/stop\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "URL:   $URL"
+          echo "Senha: $PW"
+
+          # 5) mantém o job vivo; sai se algum processo cair, se pedirem pra parar ou no prazo
+          END=$(( $(date +%s) + 335*60 ))
+          while kill -0 $CS_PID 2>/dev/null && kill -0 $CF_PID 2>/dev/null \
+                && [ ! -f /tmp/stop ] && [ "$(date +%s)" -lt "$END" ]; do
+            sleep 5
+          done
+          echo "⚠️ encerrando (processo caiu, pedido de parada ou fim do prazo)"
+
+          kill $CS_PID $CF_PID 2>/dev/null || true
+          sleep 3
+
+      # 4) Mostra o tamanho (o limite do cache é 10 GB por repositório)
+      - name: Check data size
+        if: always()
+        run: du -sh /mnt/data "$HOME/.local/share/code-server" || true
+
+      # 5) Salva no fim (roda mesmo se cancelarem o job)
+      - name: Save data
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /mnt/data
+            ~/.local/share/code-server
+          key: vscode-${{ github.run_id }}
