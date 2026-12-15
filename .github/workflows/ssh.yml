@@ -1,0 +1,17 @@
+name: ssh vps
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ssh-access:
+    # Troque 'ubuntu-latest' pelo nome do seu Larger Runner (ex: runner-64c)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: Iniciar sessão SSH aberta com tmate
+        uses: mxschmitt/action-tmate@v3
