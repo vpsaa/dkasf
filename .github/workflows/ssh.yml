@@ -9,13 +9,12 @@ jobs:
     timeout-minutes: 9999
 
     steps:
-      - name: Subir sshd
+      - name: Subir sshd com senha
         run: |
           sudo apt-get install -y openssh-server
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          echo "${{ secrets.SSH_PUBKEY }}" >> ~/.ssh/authorized_keys
-          chmod 600 ~/.ssh/authorized_keys
-          sudo service ssh start
+          echo "runner:${{ secrets.SSH_PASSWORD }}" | sudo chpasswd
+          echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password.conf
+          sudo service ssh restart
 
       - name: Abrir túnel
         run: |
