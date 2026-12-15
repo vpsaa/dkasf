@@ -79,52 +79,49 @@ jobs:
             exit 1
           fi
 
-          # 2) sobe o quick tunnel COM RETRY (a Cloudflare responde 429 quando
-          #    o IP do runner está limitado; tentar de novo com espera resolve)
+          # 2) sobe o quick tunnel. Se o cloudflared morrer (ex.: 429), sobe de novo.
+          # 3) A cada poucos segundos, pega TODAS as URLs https que apareceram
+          #    no log, testa cada uma em /healthz e loga o resultado.
+          #    A primeira que responder 200 é a URL que vale.
           URL=""
           CF_PID=""
-          for attempt in $(seq 1 12); do
+          for attempt in $(seq 1 6); do
+            echo "▶ tentativa $attempt/6 do cloudflared"
             : > /tmp/cloudflared.log
-            cloudflared tunnel --no-autoupdate --protocol http2 \
+            cloudflared tunnel --no-autoupdate \
               --url http://127.0.0.1:8080 > /tmp/cloudflared.log 2>&1 &
             CF_PID=$!
 
-            # 3) espera a URL REAL (ignora api.trycloudflare.com)
-            for i in $(seq 1 30); do
-              URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log \
-                    | grep -v '^https://api\.' | head -1 || true)
-              [ -n "$URL" ] && break
-              kill -0 $CF_PID 2>/dev/null || break
-              sleep 2
-            done
-            [ -n "$URL" ] && break
+            for round in $(seq 1 40); do
+              kill -0 $CF_PID 2>/dev/null || { echo "⚠️ cloudflared morreu:"; tail -n 5 /tmp/cloudflared.log; break; }
 
-            echo "⚠️ tentativa $attempt/12 falhou (provável 429/rate limit):"
-            tail -n 3 /tmp/cloudflared.log
+              for U in $(grep -oE 'https://[A-Za-z0-9.-]+' /tmp/cloudflared.log | sort -u); do
+                CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 6 "$U/healthz" || true)
+                if [ "$CODE" != "200" ]; then
+                  # tenta de novo por DNS-over-HTTPS (ignora cache de DNS do runner)
+                  CODE2=$(curl -s -o /dev/null -w "%{http_code}" --max-time 6 \
+                          --doh-url https://1.1.1.1/dns-query "$U/healthz" || true)
+                  [ "$CODE2" = "200" ] && CODE=200
+                fi
+                echo "🔎 rodada $round: $U -> HTTP $CODE"
+                if [ "$CODE" = "200" ]; then URL="$U"; break; fi
+              done
+
+              [ -n "$URL" ] && break
+              sleep 3
+            done
+
+            [ -n "$URL" ] && break
             kill $CF_PID 2>/dev/null || true
-            sleep $(( 15 + attempt * 10 ))
+            sleep $(( 10 + attempt * 5 ))
           done
+
           if [ -z "$URL" ]; then
-            echo "❌ tunnel não subiu depois de 12 tentativas"
+            echo "❌ nenhuma URL respondeu. Log completo do cloudflared:"
             cat /tmp/cloudflared.log
             exit 1
           fi
-
-          # 4) espera o túnel estar registrado na borda da Cloudflare
-          for i in $(seq 1 30); do
-            grep -q "Registered tunnel connection" /tmp/cloudflared.log && break
-            sleep 2
-          done
-
-          # 5) espera o DNS do subdomínio propagar e o site responder
-          #    (só publica a URL depois que realmente abre)
-          OK=0
-          for i in $(seq 1 40); do
-            CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 8 "$URL/healthz" || true)
-            if [ "$CODE" = "200" ]; then OK=1; break; fi
-            sleep 3
-          done
-          [ "$OK" = "1" ] || echo "⚠️ URL ainda não respondeu pelo runner, publicando mesmo assim"
+          echo "✅ URL QUE FUNCIONOU: $URL"
 
           # 6) publica no summary da run
           {
