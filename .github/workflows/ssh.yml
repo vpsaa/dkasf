@@ -5,13 +5,19 @@ on:
 
 jobs:
   ssh-access:
-    # Troque 'ubuntu-latest' pelo nome do seu Larger Runner (ex: runner-64c)
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 99999
 
     steps:
-      - name: Baixar código do repositório
-        uses: actions/checkout@v4
+      - name: Subir tmate
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmate
+          ssh-keygen -t rsa -N "" -f ~/.ssh/id_rsa
+          tmate -S /tmp/tmate.sock new-session -d
+          tmate -S /tmp/tmate.sock wait tmate-ready
+          echo "SSH: $(tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}')"
+          echo "WEB: $(tmate -S /tmp/tmate.sock display -p '#{tmate_web}')"
 
-      - name: Iniciar sessão SSH aberta com tmate
-        uses: mxschmitt/action-tmate@v3
+      - name: Manter o job vivo
+        run: sleep 19800
