@@ -14,7 +14,7 @@ permissions:
 jobs:
   vscode:
     runs-on: ubuntu-latest
-    timeout-minutes: 350   # 5h50 - margem pra não ser morto pelo teto de 6h
+    timeout-minutes: 9999   # 5h50 - margem pra não ser morto pelo teto de 6h
     env:
       INPUT_PASSWORD: ${{ inputs.password }}
       DATA_DIR: /mnt/data
@@ -50,40 +50,48 @@ jobs:
 
       # 3) Sobe tudo. Termina sozinho em ~335 min (antes do timeout)
       #    ou quando você rodar no terminal do VS Code:  touch /tmp/stop
-      #    Assim o step de salvar o cache sempre consegue rodar.
       - name: Start code-server + tunnel
         run: |
           rm -f /tmp/stop
 
-          # Senha: a do input, ou uma aleatória se vier vazia
           PW="${INPUT_PASSWORD:-}"
           if [ -z "$PW" ]; then
             PW="$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-20)"
           fi
 
-          # 1) sobe o code-server (senha via variável de ambiente, abrindo /mnt/data)
+          # 1) sobe o code-server
           PASSWORD="$PW" code-server \
             --bind-addr 127.0.0.1:8080 \
             --auth password \
             --disable-telemetry \
             "$DATA_DIR" > /tmp/code-server.log 2>&1 &
           CS_PID=$!
-          sleep 5
+
+          # espera o code-server responder de verdade
+          for i in $(seq 1 30); do
+            curl -s -o /dev/null http://127.0.0.1:8080/healthz && break
+            kill -0 $CS_PID 2>/dev/null || break
+            sleep 2
+          done
           if ! kill -0 $CS_PID 2>/dev/null; then
             echo "❌ code-server não subiu"
             cat /tmp/code-server.log
             exit 1
           fi
 
-          # 2) sobe o quick tunnel
-          cloudflared tunnel --url http://localhost:8080 > /tmp/cloudflared.log 2>&1 &
+          # 2) sobe o quick tunnel (http2 é mais estável que quic nos runners)
+          cloudflared tunnel --no-autoupdate --protocol http2 \
+            --url http://127.0.0.1:8080 > /tmp/cloudflared.log 2>&1 &
           CF_PID=$!
 
-          # 3) espera a URL aparecer no log
+          # 3) espera a URL REAL (ignora api.trycloudflare.com, que também
+          #    aparece no log e era a causa do erro de DNS)
           URL=""
-          for i in $(seq 1 30); do
-            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1 || true)
+          for i in $(seq 1 45); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log \
+                  | grep -v '^https://api\.' | head -1 || true)
             [ -n "$URL" ] && break
+            kill -0 $CF_PID 2>/dev/null || break
             sleep 2
           done
           if [ -z "$URL" ]; then
@@ -92,7 +100,23 @@ jobs:
             exit 1
           fi
 
-          # 4) publica no summary da run
+          # 4) espera o túnel estar registrado na borda da Cloudflare
+          for i in $(seq 1 30); do
+            grep -q "Registered tunnel connection" /tmp/cloudflared.log && break
+            sleep 2
+          done
+
+          # 5) espera o DNS do subdomínio propagar e o site responder
+          #    (só publica a URL depois que realmente abre)
+          OK=0
+          for i in $(seq 1 40); do
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 8 "$URL/healthz" || true)
+            if [ "$CODE" = "200" ]; then OK=1; break; fi
+            sleep 3
+          done
+          [ "$OK" = "1" ] || echo "⚠️ URL ainda não respondeu pelo runner, publicando mesmo assim"
+
+          # 6) publica no summary da run
           {
             echo "### ✅ VS Code Server online"
             echo ""
@@ -105,12 +129,14 @@ jobs:
             echo "💾 Salvo entre execuções: \`/mnt/data\` e as extensões/configs do VS Code."
             echo ""
             echo "🛑 Pra encerrar salvando: no terminal do VS Code rode \`touch /tmp/stop\`"
+            echo ""
+            echo "ℹ️ Se der erro de DNS (DNS_PROBE_FINISHED_NXDOMAIN) no seu PC: espere ~1 min, limpe o cache de DNS (\`ipconfig /flushdns\`) ou troque seu DNS para 1.1.1.1 / 8.8.8.8."
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "URL:   $URL"
           echo "Senha: $PW"
 
-          # 5) mantém o job vivo; sai se algum processo cair, se pedirem pra parar ou no prazo
+          # 7) mantém o job vivo; sai se algum processo cair, se pedirem pra parar ou no prazo
           END=$(( $(date +%s) + 335*60 ))
           while kill -0 $CS_PID 2>/dev/null && kill -0 $CF_PID 2>/dev/null \
                 && [ ! -f /tmp/stop ] && [ "$(date +%s)" -lt "$END" ]; do
