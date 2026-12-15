@@ -14,7 +14,7 @@ permissions:
 jobs:
   vscode:
     runs-on: ubuntu-latest
-    timeout-minutes: 350   # 5h50 - margem pra não ser morto pelo teto de 6h
+    timeout-minutes: 360   # 5h50 - margem pra não ser morto pelo teto de 6h
     env:
       INPUT_PASSWORD: ${{ inputs.password }}
       DATA_DIR: /mnt/data
@@ -47,6 +47,19 @@ jobs:
           curl -fL --output /tmp/cloudflared.deb \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
           sudo dpkg -i /tmp/cloudflared.deb
+
+      # Tor: proxy SOCKS grátis, sem conta, usado só se o IP do runner tomar 429
+      - name: Install Tor (proxy to dodge 429)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y tor
+          sudo service tor start || sudo tor --RunAsDaemon 1
+          for i in $(seq 1 30); do
+            IP=$(curl -s --max-time 8 --socks5-hostname 127.0.0.1:9050 https://api.ipify.org || true)
+            [ -n "$IP" ] && { echo "🧅 Tor pronto, IP de saída: $IP"; break; }
+            sleep 3
+          done
+          echo "IP direto do runner: $(curl -s --max-time 8 https://api.ipify.org || true)"
 
       # 3) Sobe tudo. Termina sozinho em ~335 min (antes do timeout)
       #    ou quando você rodar no terminal do VS Code:  touch /tmp/stop
@@ -88,8 +101,15 @@ jobs:
           for attempt in $(seq 1 6); do
             echo "▶ tentativa $attempt/6 do cloudflared"
             : > /tmp/cloudflared.log
-            cloudflared tunnel --no-autoupdate \
-              --url http://127.0.0.1:8080 > /tmp/cloudflared.log 2>&1 &
+            if [ "$attempt" -ge 3 ]; then
+              echo "🧅 tentativa via Tor (IP diferente do runner)"
+              HTTPS_PROXY=socks5://127.0.0.1:9050 ALL_PROXY=socks5://127.0.0.1:9050 \
+                cloudflared tunnel --no-autoupdate \
+                --url http://127.0.0.1:8080 > /tmp/cloudflared.log 2>&1 &
+            else
+              cloudflared tunnel --no-autoupdate \
+                --url http://127.0.0.1:8080 > /tmp/cloudflared.log 2>&1 &
+            fi
             CF_PID=$!
 
             for round in $(seq 1 40); do
