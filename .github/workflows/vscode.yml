@@ -44,40 +44,60 @@ jobs:
           restore-keys: |
             vscode-data-
 
-      - name: Start code-server + tunnel
+      - name: Start code-server
         run: |
           code-server /mnt/data > /tmp/code-server.log 2>&1 &
-          CS_PID=$!
+          echo $! > /tmp/cs.pid
           sleep 5
-          if ! kill -0 $CS_PID 2>/dev/null; then
+          if ! kill -0 "$(cat /tmp/cs.pid)" 2>/dev/null; then
             echo "❌ code-server não subiu"
             cat /tmp/code-server.log
             exit 1
           fi
+          echo "✅ code-server rodando (pid $(cat /tmp/cs.pid))"
 
-          ssh -o StrictHostKeyChecking=no -R 80:localhost:8080 nokey@localhost.run > /tmp/tunnel.log 2>&1 &
-          TUN_PID=$!
+      - name: Tunnel loop (pinggy, regenera o link sozinho)
+        run: |
+          echo "## 🖥️ VS Code Server" >> $GITHUB_STEP_SUMMARY
+          echo "🔑 **Senha**: \`${{ inputs.password }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
 
-          URL=""
-          for i in $(seq 1 30); do
-            URL=$(grep -oE 'https://[a-z0-9.-]+\.lhr\.life' /tmp/tunnel.log | head -1)
-            [ -n "$URL" ] && break
-            sleep 2
+          ROUND=0
+          while kill -0 "$(cat /tmp/cs.pid)" 2>/dev/null; do
+            ROUND=$((ROUND+1))
+            LOG="/tmp/pinggy_${ROUND}.log"
+
+            ssh -p 443 -R0:localhost:8080 \
+                -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null \
+                -o ServerAliveInterval=30 \
+                qr@a.pinggy.io > "$LOG" 2>&1 &
+            TUN_PID=$!
+
+            URL=""
+            for i in $(seq 1 30); do
+              URL=$(grep -oE 'https://[a-z0-9]+\.a\.free\.pinggy\.link' "$LOG" | head -1)
+              [ -n "$URL" ] && break
+              sleep 2
+            done
+
+            if [ -z "$URL" ]; then
+              echo "⚠️ túnel #$ROUND não gerou link, log:"
+              cat "$LOG"
+              sleep 5
+              continue
+            fi
+
+            echo "🔗 Link #$ROUND: $URL"
+            {
+              echo "- \`$(date -u +%H:%M:%S)\` → $URL"
+            } >> $GITHUB_STEP_SUMMARY
+
+            # espera esse túnel cair (expira em ~60min no free tier)
+            while kill -0 $TUN_PID 2>/dev/null && kill -0 "$(cat /tmp/cs.pid)" 2>/dev/null; do
+              sleep 10
+            done
+            echo "↻ túnel #$ROUND caiu, gerando outro..."
           done
-          if [ -z "$URL" ]; then
-            echo "❌ tunnel não subiu"
-            cat /tmp/tunnel.log
-            exit 1
-          fi
 
-          {
-            echo "### ✅ VS Code Server online"
-            echo "🔗 **URL**: $URL"
-            echo "🔑 **Senha**: \`${{ inputs.password }}\`"
-            echo "💾 **Workspace persistente**: /mnt/data (cache até 10GB)"
-          } >> $GITHUB_STEP_SUMMARY
-
-          while kill -0 $CS_PID 2>/dev/null && kill -0 $TUN_PID 2>/dev/null; do
-            sleep 30
-          done
-          echo "⚠️ algum processo caiu — encerrando"
+          echo "⚠️ code-server caiu — encerrando job"
