@@ -6,31 +6,31 @@ on:
 jobs:
   ssh-access:
     runs-on: ubuntu-24.04
-    timeout-minutes: 9999
+    timeout-minutes: 9999999999
     env:
       SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
 
     steps:
-      # 1) Falha rápido se o secret não existir
-      - name: Validar secret
-        run: |
-          if [ -z "$SSH_PASSWORD" ]; then
-            echo "::error::Secret SSH_PASSWORD vazio. Crie em Settings > Secrets and variables > Actions > New repository secret."
-            exit 1
-          fi
-
-      # 2) Prepara TUDO antes de abrir o túnel
+      # 1) Prepara TUDO antes do túnel
       - name: Preparar sshd, usuário e senha
         run: |
           set -euo pipefail
 
+          # Se o secret estiver vazio, gera uma senha aleatória e mostra no log
+          if [ -z "${SSH_PASSWORD:-}" ]; then
+            SSH_PASSWORD="$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-20)"
+            echo "=============================================="
+            echo " SECRET VAZIO - SENHA GERADA PARA ESTA SESSAO:"
+            echo " usuario: runner"
+            echo " senha:   $SSH_PASSWORD"
+            echo "=============================================="
+          fi
+
           sudo apt-get update -y
           sudo apt-get install -y openssh-server
 
-          # Senha via stdin (não aparece em log nem em argumentos)
           printf '%s:%s\n' "runner" "$SSH_PASSWORD" | sudo chpasswd
 
-          # Config do sshd
           sudo mkdir -p /etc/ssh/sshd_config.d /run/sshd
           sudo tee /etc/ssh/sshd_config.d/99-custom.conf >/dev/null <<'EOF'
           PasswordAuthentication yes
@@ -41,12 +41,10 @@ jobs:
           ClientAliveCountMax 4
           EOF
 
-          # Valida config e sobe o serviço
           sudo sshd -t
           sudo systemctl enable ssh >/dev/null 2>&1 || true
           sudo systemctl restart ssh || sudo service ssh restart
 
-          # Confirma que está escutando na porta 22
           for i in $(seq 1 15); do
             if sudo ss -ltn | grep -q ':22 '; then
               echo "sshd OK na porta 22"
@@ -58,7 +56,7 @@ jobs:
           sudo systemctl status ssh --no-pager || true
           exit 1
 
-      # 3) Só agora abre o túnel (com reconexão automática)
+      # 2) Só agora abre o túnel (reconecta sozinho se cair)
       - name: Abrir túnel
         run: |
           while true; do
