@@ -76,7 +76,7 @@ jobs:
 
             URL=""
             for i in $(seq 1 30); do
-              URL=$(grep -oE 'https://[a-z0-9]+\.a\.free\.pinggy\.link' "$LOG" | head -1)
+              URL=$(grep -oE 'https://[a-z0-9-]+\.(free\.pinggy\.net|run\.pinggy-free\.link)' "$LOG" | head -1)
               [ -n "$URL" ] && break
               sleep 2
             done
