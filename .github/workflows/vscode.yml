@@ -14,7 +14,7 @@ permissions:
 jobs:
   vscode:
     runs-on: ubuntu-latest
-    timeout-minutes: 9999   # 5h50 - margem pra não ser morto pelo teto de 6h
+    timeout-minutes: 350   # 5h50 - margem pra não ser morto pelo teto de 6h
     env:
       INPUT_PASSWORD: ${{ inputs.password }}
       DATA_DIR: /mnt/data
@@ -79,23 +79,33 @@ jobs:
             exit 1
           fi
 
-          # 2) sobe o quick tunnel (http2 é mais estável que quic nos runners)
-          cloudflared tunnel --no-autoupdate --protocol http2 \
-            --url http://127.0.0.1:8080 > /tmp/cloudflared.log 2>&1 &
-          CF_PID=$!
-
-          # 3) espera a URL REAL (ignora api.trycloudflare.com, que também
-          #    aparece no log e era a causa do erro de DNS)
+          # 2) sobe o quick tunnel COM RETRY (a Cloudflare responde 429 quando
+          #    o IP do runner está limitado; tentar de novo com espera resolve)
           URL=""
-          for i in $(seq 1 45); do
-            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log \
-                  | grep -v '^https://api\.' | head -1 || true)
+          CF_PID=""
+          for attempt in $(seq 1 12); do
+            : > /tmp/cloudflared.log
+            cloudflared tunnel --no-autoupdate --protocol http2 \
+              --url http://127.0.0.1:8080 > /tmp/cloudflared.log 2>&1 &
+            CF_PID=$!
+
+            # 3) espera a URL REAL (ignora api.trycloudflare.com)
+            for i in $(seq 1 30); do
+              URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log \
+                    | grep -v '^https://api\.' | head -1 || true)
+              [ -n "$URL" ] && break
+              kill -0 $CF_PID 2>/dev/null || break
+              sleep 2
+            done
             [ -n "$URL" ] && break
-            kill -0 $CF_PID 2>/dev/null || break
-            sleep 2
+
+            echo "⚠️ tentativa $attempt/12 falhou (provável 429/rate limit):"
+            tail -n 3 /tmp/cloudflared.log
+            kill $CF_PID 2>/dev/null || true
+            sleep $(( 15 + attempt * 10 ))
           done
           if [ -z "$URL" ]; then
-            echo "❌ tunnel não subiu"
+            echo "❌ tunnel não subiu depois de 12 tentativas"
             cat /tmp/cloudflared.log
             exit 1
           fi
